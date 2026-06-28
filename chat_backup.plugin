@@ -1,0 +1,650 @@
+# -*- coding: utf-8 -*-
+#
+# Chat Backup — плагин для exteraGram.
+# Помечаешь чаты в их меню ("добавить в бэкап"), потом одной кнопкой
+# в боковом меню выгружаешь всю историю выбранных чатов в JSON + медиа
+# в папку на телефоне. Выгрузка резюмируемая: если процесс прервётся
+# (свернул приложение, FLOOD_WAIT, перезагрузка) — продолжит с чекпоинта.
+#
+# Что надёжно работает: выгрузка текстовой истории (getHistory с пагинацией,
+# обработкой FLOOD_WAIT и чекпоинтами).
+# Что best-effort: активное скачивание медиа через FileLoader — зависит от
+# внутренностей Telegram-Android конкретной сборки. Уже закешированные медиа
+# (открытые в чате) копируются всегда; некешированные — по возможности.
+# Медиа выключено по умолчанию, включается в настройках плагина.
+
+import os
+import re
+import json
+import time
+import threading
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType, HookResult, HookStrategy
+from ui.settings import Header, Switch
+from ui.bulletin import BulletinHelper
+from android_utils import log, run_on_ui_thread
+from client_utils import (
+    run_on_queue,
+    send_request,
+    get_messages_controller,
+    get_file_loader,
+    get_user_config,
+)
+from file_utils import get_documents_dir, ensure_dir_exists
+
+from org.telegram.tgnet import TLRPC
+
+__id__ = "chat_backup"
+__name__ = "Chat Backup"
+__description__ = (
+    "Выгрузка выбранных чатов в JSON + медиа на телефон по одной кнопке. "
+    "Резюмируемая выгрузка с обработкой FLOOD_WAIT.\n"
+    "Чаты помечаются через меню чата, запуск — через боковое меню."
+)
+__author__ = "@you"
+__version__ = "1.3.0"
+__icon__ = "exteraPlugins/1"
+__min_version__ = "11.12.0"
+
+# ---- константы ----
+PAGE_LIMIT = 100              # сообщений за один getHistory (макс ~100)
+REQUEST_TIMEOUT = 90          # сек ожидания ответа на один запрос
+PER_PAGE_PAUSE = 0.4          # пауза между страницами, чтобы реже ловить FLOOD_WAIT
+MEDIA_LOAD_TIMEOUT = 120      # сек ожидания загрузки одного медиафайла
+BACKUP_DIR_NAME = "TelegramBackup"
+STATE_FILE = "backup_state.json"  # чекпоинты, в data-папке плагина
+
+
+class ChatBackupPlugin(BasePlugin):
+
+    # ---------- lifecycle ----------
+
+    def on_plugin_load(self):
+        self._stop = False
+        self._running = False
+        self._lock = threading.Lock()
+
+        # Все кнопки — в меню чата (три точки справа сверху), оно видно всегда.
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="📥 Бэкап: вкл/выкл этот чат",
+                icon="msg_download",
+                on_click=self._toggle_chat,
+                priority=6,
+            )
+        )
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="▶️ Скачать выбранные чаты",
+                icon="msg_download",
+                on_click=self._on_start_clicked,
+                priority=5,
+            )
+        )
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="🗑 Бэкап: очистить выбор",
+                icon="msg_delete",
+                on_click=self._on_clear_clicked,
+                priority=4,
+            )
+        )
+
+        # Запасной триггер: напиши ".backup" в любом чате — выгрузка стартует
+        # (сообщение НЕ отправится). ".backup status" — что выбрано,
+        # ".backup clear" — очистить выбор.
+        self.add_on_send_message_hook()
+
+        self.log("Chat Backup loaded")
+
+    def on_plugin_unload(self):
+        # Прерываем фоновую джобу, если идёт.
+        self._stop = True
+        self.log("Chat Backup unloaded")
+
+    def create_settings(self):
+        return [
+            Header(text="Бэкап"),
+            Switch(
+                key="download_media",
+                text="Скачивать медиа",
+                subtext="Фото/видео/файлы. Может занять много места и времени.",
+                default=False,
+            ),
+            Switch(
+                key="skip_service",
+                text="Пропускать сервисные сообщения",
+                subtext="Вступления в группу, смена аватара и т.п.",
+                default=True,
+            ),
+            Switch(
+                key="verbose",
+                text="Подробные уведомления",
+                subtext="Показывать прогресс по страницам.",
+                default=True,
+            ),
+        ]
+
+    # ---------- выбор чатов ----------
+
+    def _get_selected(self):
+        raw = self.get_setting("selected_chats", [])
+        try:
+            return [int(x) for x in raw]
+        except Exception:
+            return []
+
+    def _set_selected(self, ids):
+        self.set_setting("selected_chats", [int(x) for x in ids])
+
+    def _dialog_id_from_context(self, context):
+        # У разных меню набор ключей отличается — пробуем по очереди.
+        for key in ("dialog_id", "chatId", "userId"):
+            val = context.get(key)
+            if val:
+                try:
+                    return int(val)
+                except Exception:
+                    pass
+        chat = context.get("chat")
+        if chat is not None and getattr(chat, "id", None):
+            return -int(chat.id)  # для групп/каналов dialog_id отрицательный
+        user = context.get("user")
+        if user is not None and getattr(user, "id", None):
+            return int(user.id)
+        return None
+
+    def _toggle_chat(self, context):
+        dialog_id = self._dialog_id_from_context(context)
+        if dialog_id is None:
+            self._toast("Не удалось определить чат")
+            return
+        selected = self._get_selected()
+        if dialog_id in selected:
+            selected.remove(dialog_id)
+            self._set_selected(selected)
+            self._toast(f"Чат убран из бэкапа. Всего: {len(selected)}")
+        else:
+            selected.append(dialog_id)
+            self._set_selected(selected)
+            self._toast(f"Чат добавлен в бэкап. Всего: {len(selected)}")
+
+    def _on_clear_clicked(self, context):
+        self._set_selected([])
+        self._toast("Список бэкапа очищен")
+
+    # ---------- запуск ----------
+
+    def _on_start_clicked(self, context):
+        if self._running:
+            self._toast("Бэкап уже идёт")
+            return
+        selected = self._get_selected()
+        if not selected:
+            self._toast("Сначала выбери чаты (меню чата → «Бэкап: вкл/выкл»)")
+            return
+        self._stop = False
+        self._running = True
+        self._toast(f"Старт бэкапа: {len(selected)} чат(ов)")
+        # Тяжёлая работа — на фоновой очереди, не на UI-потоке.
+        run_on_queue(self._run_backup)
+
+    def on_send_message_hook(self, account, params):
+        # Перехватываем команды ".backup..." и не даём им отправиться в чат.
+        try:
+            msg = getattr(params, "message", None)
+            if not isinstance(msg, str):
+                return HookResult()
+            low = msg.strip().lower()
+            if low == ".backup":
+                self._on_start_clicked({})
+                return HookResult(strategy=HookStrategy.CANCEL)
+            if low == ".backup status":
+                self._toast(f"Выбрано чатов: {len(self._get_selected())}")
+                return HookResult(strategy=HookStrategy.CANCEL)
+            if low == ".backup clear":
+                self._set_selected([])
+                self._toast("Список бэкапа очищен")
+                return HookResult(strategy=HookStrategy.CANCEL)
+        except Exception as e:
+            self.log(f"cmd hook fail: {e}")
+        return HookResult()
+
+    # ---------- основной цикл ----------
+
+    def _resolve_out_root(self):
+        """Ищем папку, которую видно в проводнике и куда реально можно писать.
+        Сначала пробуем общие «Загрузки», потом — внутренние папки Telegram."""
+        candidates = [
+            "/storage/emulated/0/Download/" + BACKUP_DIR_NAME,
+            "/sdcard/Download/" + BACKUP_DIR_NAME,
+            "/storage/emulated/0/Documents/" + BACKUP_DIR_NAME,
+        ]
+        try:
+            candidates.append(os.path.join(get_documents_dir(), BACKUP_DIR_NAME))
+        except Exception:
+            pass
+        for root in candidates:
+            try:
+                ensure_dir_exists(root)
+                test = os.path.join(root, ".write_test")
+                with open(test, "w") as f:
+                    f.write("ok")
+                os.remove(test)
+                return root
+            except Exception:
+                continue
+        # крайний случай — папка плагина
+        fallback = os.path.join(get_documents_dir(), BACKUP_DIR_NAME)
+        ensure_dir_exists(fallback)
+        return fallback
+
+    def _run_backup(self):
+        try:
+            selected = self._get_selected()
+            out_root = self._resolve_out_root()
+            self._toast(f"Сохраняю в:\n{out_root}")
+            self.log(f"Backup output root: {out_root}")
+            state = self._load_state(out_root)
+
+            total = len(selected)
+            for idx, dialog_id in enumerate(selected, start=1):
+                if self._stop:
+                    break
+                self._toast(f"[{idx}/{total}] Чат {dialog_id}…")
+                try:
+                    self._backup_chat(dialog_id, out_root, state)
+                except Exception as e:
+                    self.log(f"Ошибка в чате {dialog_id}: {e}")
+                    self._toast(f"Чат {dialog_id}: ошибка ({e})")
+
+            if self._stop:
+                self._toast(f"Остановлено. Прогресс сохранён в:\n{out_root}")
+            else:
+                self._toast(f"Готово ✅ Файлы тут:\n{out_root}")
+        except Exception as e:
+            self.log(f"Фатальная ошибка бэкапа: {e}")
+            self._toast(f"Бэкап упал: {e}")
+        finally:
+            self._running = False
+
+    def _backup_chat(self, dialog_id, out_root, state):
+        mc = get_messages_controller()
+        input_peer = mc.getInputPeer(dialog_id)
+        if input_peer is None:
+            self._toast(f"Чат {dialog_id}: нет доступа (getInputPeer=None)")
+            return
+
+        chat_dir = os.path.join(out_root, str(dialog_id))
+        ensure_dir_exists(chat_dir)
+        media_dir = os.path.join(chat_dir, "media")
+        names = self._load_names(chat_dir)  # id -> имя, копится по ходу выгрузки
+
+        key = str(dialog_id)
+        st = state.get(key, {"offset_id": 0, "count": 0, "done": False})
+        if st.get("done"):
+            self._toast(f"Чат {dialog_id} уже выгружен, пропускаю")
+            return
+
+        offset_id = int(st.get("offset_id", 0))
+        count = int(st.get("count", 0))
+        download_media = bool(self.get_setting("download_media", False))
+        skip_service = bool(self.get_setting("skip_service", True))
+        verbose = bool(self.get_setting("verbose", True))
+
+        # Дописываем в JSONL (по сообщению на строку) — устойчиво к обрывам.
+        jsonl_path = os.path.join(chat_dir, "messages.jsonl")
+
+        while not self._stop:
+            req = TLRPC.TL_messages_getHistory()
+            req.peer = input_peer
+            req.offset_id = offset_id
+            req.offset_date = 0
+            req.add_offset = 0
+            req.limit = PAGE_LIMIT
+            req.max_id = 0
+            req.min_id = 0
+            req.hash = 0
+
+            resp, err = self._request_with_flood(req)
+            if err is not None:
+                self._toast(f"Чат {dialog_id}: запрос не прошёл ({err})")
+                break
+            if resp is None:
+                break
+
+            # В ответе getHistory приходят участники — копим карту id->имя.
+            self._harvest_names(resp, names)
+
+            messages = self._java_list(getattr(resp, "messages", None))
+            if not messages:
+                st["done"] = True
+                break
+
+            with open(jsonl_path, "a", encoding="utf-8") as f:
+                for msg in messages:
+                    try:
+                        if skip_service and self._is_service(msg):
+                            continue
+                        rec = self._serialize_message(msg)
+                        rec["from_name"] = self._resolve_name(msg, names)
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        count += 1
+                        if download_media and getattr(msg, "media", None) is not None:
+                            try:
+                                self._try_download_media(msg, media_dir)
+                            except Exception as me:
+                                self.log(f"media fail msg={getattr(msg,'id','?')}: {me}")
+                    except Exception as se:
+                        self.log(f"serialize fail: {se}")
+
+            # Следующая страница — от самого старого id в текущей пачке.
+            last = messages[-1]
+            new_offset = int(getattr(last, "id", 0))
+            if new_offset <= 0 or new_offset == offset_id:
+                st["done"] = True
+                offset_id = new_offset
+                break
+            offset_id = new_offset
+
+            # Чекпоинт после каждой страницы.
+            st["offset_id"] = offset_id
+            st["count"] = count
+            state[key] = st
+            self._save_state(out_root, state)
+            self._save_names(chat_dir, names)
+
+            if verbose:
+                self._toast(f"Чат {dialog_id}: {count} сообщений…")
+            self._sleep(PER_PAGE_PAUSE)
+
+        st["offset_id"] = offset_id
+        st["count"] = count
+        state[key] = st
+        self._save_state(out_root, state)
+        self._save_names(chat_dir, names)
+        if st.get("done"):
+            self._toast(f"Чат {dialog_id}: готово, {count} сообщений")
+
+    # ---------- имена участников ----------
+
+    def _harvest_names(self, resp, names):
+        for u in self._java_list(getattr(resp, "users", None)):
+            try:
+                uid = int(getattr(u, "id", 0))
+                if not uid:
+                    continue
+                fn = str(getattr(u, "first_name", "") or "")
+                ln = str(getattr(u, "last_name", "") or "")
+                un = str(getattr(u, "username", "") or "")
+                full = (fn + " " + ln).strip()
+                if not full:
+                    full = ("@" + un) if un else ("id" + str(uid))
+                names[str(uid)] = full
+            except Exception:
+                pass
+        for c in self._java_list(getattr(resp, "chats", None)):
+            try:
+                cid = int(getattr(c, "id", 0))
+                if not cid:
+                    continue
+                title = str(getattr(c, "title", "") or "")
+                names[str(cid)] = title if title else ("chat" + str(cid))
+            except Exception:
+                pass
+
+    def _peer_num_id(self, peer):
+        if peer is None:
+            return None
+        for attr in ("user_id", "chat_id", "channel_id"):
+            v = getattr(peer, attr, 0)
+            if v:
+                return int(v)
+        return None
+
+    def _resolve_name(self, msg, names):
+        peer = getattr(msg, "from_id", None) or getattr(msg, "peer_id", None)
+        pid = self._peer_num_id(peer)
+        if pid is None:
+            return ""
+        return names.get(str(pid), "id" + str(pid))
+
+    def _names_path(self, chat_dir):
+        return os.path.join(chat_dir, "names.json")
+
+    def _load_names(self, chat_dir):
+        try:
+            p = self._names_path(chat_dir)
+            if os.path.exists(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception as e:
+            self.log(f"names load fail: {e}")
+        return {}
+
+    def _save_names(self, chat_dir, names):
+        try:
+            with open(self._names_path(chat_dir), "w", encoding="utf-8") as f:
+                json.dump(names, f, ensure_ascii=False)
+        except Exception as e:
+            self.log(f"names save fail: {e}")
+
+    # ---------- сетевой слой ----------
+
+    def _request_with_flood(self, req):
+        """Синхронная отправка с авто-ожиданием FLOOD_WAIT."""
+        while not self._stop:
+            resp, err = self._send_request_sync(req)
+            if err is None:
+                return resp, None
+            text = str(getattr(err, "text", "") or err)
+            m = re.search(r"FLOOD_WAIT_(\d+)", text)
+            if m:
+                wait = int(m.group(1)) + 1
+                self._toast(f"FLOOD_WAIT: жду {wait} c")
+                self._sleep(wait)
+                continue
+            # прочие ошибки (PEER_ID_INVALID, CHANNEL_PRIVATE и т.п.) — не ретраим
+            return None, text
+        return None, "stopped"
+
+    def _send_request_sync(self, req):
+        """send_request асинхронный → блокируемся через Event (мы на фон-очереди)."""
+        box = {"resp": None, "err": None}
+        ev = threading.Event()
+
+        def cb(response, error):
+            box["resp"] = response
+            box["err"] = error
+            ev.set()
+
+        send_request(req, cb)
+        if not ev.wait(REQUEST_TIMEOUT):
+            return None, "timeout"
+        return box["resp"], box["err"]
+
+    # ---------- сериализация ----------
+
+    def _is_service(self, msg):
+        cls = type(msg).__name__
+        return "Service" in cls or getattr(msg, "action", None) is not None
+
+    def _peer_to_dict(self, peer):
+        if peer is None:
+            return None
+        for attr in ("user_id", "chat_id", "channel_id"):
+            v = getattr(peer, attr, 0)
+            if v:
+                return {attr: int(v)}
+        return None
+
+    def _media_summary(self, media):
+        if media is None:
+            return None
+        cls = type(media).__name__
+        info = {"type": cls}
+        doc = getattr(media, "document", None)
+        if doc is not None:
+            info["doc_id"] = int(getattr(doc, "id", 0))
+            info["size"] = int(getattr(doc, "size", 0))
+            info["mime"] = str(getattr(doc, "mime_type", "") or "")
+            attrs = self._java_list(getattr(doc, "attributes", None))
+            for a in attrs or []:
+                fn = getattr(a, "file_name", None)
+                if fn:
+                    info["file_name"] = str(fn)
+                    break
+        if getattr(media, "photo", None) is not None:
+            info["has_photo"] = True
+        return info
+
+    def _serialize_message(self, msg):
+        rec = {
+            "id": int(getattr(msg, "id", 0)),
+            "date": int(getattr(msg, "date", 0)),
+            "out": bool(getattr(msg, "out", False)),
+            "text": str(getattr(msg, "message", "") or ""),
+            "from": self._peer_to_dict(getattr(msg, "from_id", None)),
+            "peer": self._peer_to_dict(getattr(msg, "peer_id", None)),
+            "edit_date": int(getattr(msg, "edit_date", 0) or 0),
+            "views": int(getattr(msg, "views", 0) or 0),
+            "grouped_id": int(getattr(msg, "grouped_id", 0) or 0),
+        }
+        reply = getattr(msg, "reply_to", None)
+        if reply is not None:
+            rec["reply_to_msg_id"] = int(getattr(reply, "reply_to_msg_id", 0) or 0)
+        media = getattr(msg, "media", None)
+        if media is not None:
+            rec["media"] = self._media_summary(media)
+        return rec
+
+    # ---------- медиа (best-effort) ----------
+
+    def _try_download_media(self, msg, media_dir):
+        """
+        Сначала пытаемся взять уже закешированный файл (надёжно).
+        Если его нет — пробуем активно загрузить через FileLoader (хрупко,
+        зависит от сборки Telegram-Android). Любой сбой здесь не валит бэкап.
+        """
+        fl = get_file_loader()
+        if fl is None:
+            return
+        try:
+            src_file = fl.getPathToMessage(msg)
+        except Exception:
+            src_file = None
+
+        if src_file is not None and src_file.exists() and src_file.length() > 0:
+            self._copy_to_media(src_file, media_dir, msg)
+            return
+
+        # Некешированный файл — пробуем загрузить. Здесь наиболее вероятна
+        # несовместимость по сигнатуре loadFile между версиями: если падает,
+        # достаточно поправить этот блок под свою сборку.
+        try:
+            document = getattr(getattr(msg, "media", None), "document", None)
+            if document is None:
+                return  # фото/прочее активно не тянем, только из кеша
+            # PRIORITY_NORMAL=1, cacheType=0 — типичные значения в TG-Android
+            fl.loadFile(document, msg, 1, 0)
+        except Exception as e:
+            self.log(f"loadFile skip: {e}")
+            return
+
+        # Ждём появления файла на диске (poll вместо NotificationCenter — проще и стабильнее).
+        waited = 0.0
+        while waited < MEDIA_LOAD_TIMEOUT and not self._stop:
+            try:
+                if src_file is not None and src_file.exists() and src_file.length() > 0:
+                    self._copy_to_media(src_file, media_dir, msg)
+                    return
+            except Exception:
+                pass
+            self._sleep(1.0)
+            waited += 1.0
+
+    def _copy_to_media(self, src_file, media_dir, msg):
+        ensure_dir_exists(media_dir)
+        name = None
+        media = getattr(msg, "media", None)
+        info = self._media_summary(media) if media else None
+        if info and info.get("file_name"):
+            name = info["file_name"]
+        if not name:
+            ext = ""
+            try:
+                src_name = str(src_file.getName())
+                if "." in src_name:
+                    ext = src_name[src_name.rfind("."):]
+            except Exception:
+                ext = ""
+            name = f"{getattr(msg, 'id', 'file')}{ext}"
+        dst = os.path.join(media_dir, f"{getattr(msg, 'id', 0)}_{name}")
+        if os.path.exists(dst):
+            return
+        try:
+            with open(str(src_file.getAbsolutePath()), "rb") as fin, open(dst, "wb") as fout:
+                while True:
+                    chunk = fin.read(1024 * 256)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+        except Exception as e:
+            self.log(f"copy media fail: {e}")
+
+    # ---------- чекпоинты ----------
+
+    def _state_path(self, out_root):
+        return os.path.join(out_root, STATE_FILE)
+
+    def _load_state(self, out_root):
+        path = self._state_path(out_root)
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception as e:
+            self.log(f"state load fail: {e}")
+        return {}
+
+    def _save_state(self, out_root, state):
+        try:
+            with self._lock:
+                with open(self._state_path(out_root), "w", encoding="utf-8") as f:
+                    json.dump(state, f, ensure_ascii=False)
+        except Exception as e:
+            self.log(f"state save fail: {e}")
+
+    # ---------- утилиты ----------
+
+    def _java_list(self, jlist):
+        """Java ArrayList -> python list, безопасно."""
+        if jlist is None:
+            return []
+        try:
+            n = jlist.size()
+            return [jlist.get(i) for i in range(n)]
+        except Exception:
+            try:
+                return list(jlist)
+            except Exception:
+                return []
+
+    def _sleep(self, seconds):
+        """Прерываемый сон: реагирует на остановку плагина."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._stop:
+                return
+            time.sleep(min(0.5, max(0.0, end - time.time())))
+
+    def _toast(self, text):
+        def show():
+            try:
+                BulletinHelper.show_info(f"[Backup] {text}")
+            except Exception:
+                log(f"[Backup] {text}")
+        run_on_ui_thread(show)
